@@ -1,6 +1,58 @@
+from urllib.parse import urljoin, urlsplit
+
 import pytest
 from ..api import Client
-from base_api import BaseCore
+from base_api import BaseCore, ErrorMode, IteratorConfig, ResultOrder
+from selectolax.lexbor import LexborHTMLParser
+
+
+@pytest.mark.parametrize(
+    ("route", "factory", "card_selector"),
+    [
+        ("pornstar/violet-myers", "get_pornstar", "#vidresults p.mbtit a[href]"),
+        ("channel/tushy", "get_channel", ".profilemain p.mbtit a[href]"),
+        ("channel/perved-family", "get_channel", ".profilemain p.mbtit a[href]"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_profile_pagination_matches_live_listing(route, factory, card_selector):
+    first_url = f"https://www.eporner.com/{route}/"
+    config = IteratorConfig(
+        load_specific_sources=(),
+        order=ResultOrder.ORIGINAL,
+        page_error_mode=ErrorMode.RAISE,
+        item_error_mode=ErrorMode.RAISE,
+    )
+
+    async with BaseCore() as core:
+        expected = []
+        visited = set()
+        url = first_url
+        while url:
+            assert url not in visited
+            visited.add(url)
+            response = await core.fetch_text(url)
+            page = LexborHTMLParser(response)
+            cards = page.css(card_selector)
+            assert cards
+            expected.append([urlsplit(card.attributes["href"]).path for card in cards])
+            next_link = page.css_first(".numlist2 a.nmnext[href]")
+            url = urljoin(response.url, next_link.attributes["href"]) if next_link else None
+
+        assert len(expected) >= 2
+        profile = await getattr(Client(core), factory)(first_url, load_html=False)
+        async with profile.videos(pages="all", iterator_config=config) as stream:
+            actual = [urlsplit(row.unwrap().url).path async for row in stream]
+        assert actual == [path for page in expected for path in page]
+        assert stream.summary.exhausted
+
+        for start_page, source_page in [(2, expected[1]), (len(expected), expected[-1])]:
+            async with profile.videos(pages=1, start_page=start_page, iterator_config=config) as stream:
+                assert [urlsplit(row.unwrap().url).path async for row in stream] == source_page
+
+        async with profile.videos(pages=1, start_page=len(expected) + 1, iterator_config=config) as stream:
+            assert [row.unwrap() async for row in stream] == []
+
 
 @pytest.mark.asyncio
 async def test_pornstar():

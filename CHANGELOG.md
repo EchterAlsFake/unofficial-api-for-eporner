@@ -1,3 +1,10 @@
+# 3.0.1 — 2026-11-30
+
+- Follow the canonical URL when a profile alias redirects, including when starting on a later page.
+- Read channel videos from the channel listing and follow its numbered pages.
+- Reject sign-in pages and other HTML responses before writing an MP4.
+- Require eaf-base-api 4.3.1 for canonical pagination offsets.
+
 # 3.0.0
 
 Release 3.0.0

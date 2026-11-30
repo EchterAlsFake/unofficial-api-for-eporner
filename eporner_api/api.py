@@ -15,6 +15,7 @@ from base_api import append_url_path, profile_base_url, replace_url_path
 from urllib.parse import urlsplit, urlencode
 from base_api.modules.provider import fetch_content, download_errors, prepare_download_config
 from base_api.modules.logger import configure_app_logging, get_logger
+from base_api.modules.urls import same_site_url
 
 from dataclasses import dataclass
 from urllib.parse import urljoin
@@ -41,7 +42,7 @@ from base_api import (
     make_iterator_config as _base_make_iterator_config,
 )
 from base_api.modules.static_functions import normalize_quality_value, choose_quality_from_list, str_to_bool, get_text_safe
-from base_api.modules.errors import ResourceGone
+from base_api.modules.errors import DownloadCancelled, HTTPStatusError, ResourceGone, VideoUnavailable
 
 from eporner_api.modules.errors import (ProxyError, BotDetection, NotFound, NetworkError, UnknownNetworkError,
                                         DownloadFailed)
@@ -333,6 +334,20 @@ class Video(BaseMedia):
             mode=mode,
         )
 
+        if config.stop_event is not None and config.stop_event.is_set():
+            raise DownloadCancelled("Download cancelled.")
+        try:
+            response = await self.core.request(url, method="HEAD", timeout=config.read_timeout)
+        except HTTPStatusError as error:
+            if error.status_code != 405:
+                raise
+        else:
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            section = urlsplit(response.url).path.strip("/").split("/", 1)[0]
+            if section == "login":
+                raise VideoUnavailable("Eporner requires sign-in to download this video")
+            if content_type in {"text/html", "application/xhtml+xml"}:
+                raise DownloadFailed("Eporner returned a web page for the MP4 download")
 
         return await self.core.legacy_download(
             url=url,
@@ -403,11 +418,19 @@ class BaseProfile(BaseMedia):
     ) -> AsyncGenerator[ScrapeResult[Video], None]:
         validate_pagination(pages, start_page)
         url = profile_base_url(self.resolved_url or self.url)
-        page_url = lambda page: (
-            url.rstrip("/") + "/"
-            if page == 1
-            else append_url_path(url, page).rstrip("/") + "/"
-        )
+
+        def page_url(page):
+            return append_url_path(url, "") if page == 1 else append_url_path(url, page, "")
+
+        def page_info(content, page, rows):
+            nonlocal url
+            if page == 1:
+                resolved = getattr(content, "url", None)
+                if resolved and same_site_url(url, resolved):
+                    canonical = profile_base_url(resolved)
+                    url = urlsplit(canonical)._replace(query=urlsplit(url).query).geturl()
+            return _pagination_info(content, page, rows, page_url=page_url)
+
         if iterator_config is None:
             iterator_config = make_iterator_config()
         stream = paginated_stream(
@@ -418,9 +441,7 @@ class BaseProfile(BaseMedia):
             page_url=page_url,
             pages=pages,
             start_page=start_page,
-            page_info=lambda content, page, rows: _pagination_info(
-                content, page, rows, page_url=page_url
-            ),
+            page_info=page_info,
             verify_first=True,
             terminal_error=lambda error, page: page > 1 and http_status_is(error, 404),
         )
