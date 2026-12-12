@@ -1,4 +1,7 @@
-__all__ = ["Client", "locals", "sorting", "errors", "consts", "DownloadConfigRAW", "Video", "BaseProfile", "Pornstar", "Channel", "main"]
+from eporner_api.api import Account, BaseProfile, Channel, Client, DownloadConfigRAW, Playlist, Pornstar, User, Video, main
+from eporner_api.modules import consts, errors, locals, sorting
 
-from eporner_api.api import Client, DownloadConfigRAW, Video, BaseProfile, Pornstar, Channel, main
-from eporner_api.modules import locals, sorting, errors, consts
+__all__ = [
+    "Account", "BaseProfile", "Channel", "Client", "DownloadConfigRAW", "Playlist",
+    "Pornstar", "User", "Video", "consts", "errors", "locals", "main", "sorting",
+]

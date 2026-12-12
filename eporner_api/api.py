@@ -5,12 +5,15 @@ from base_api.modules.pagination import linked_page, http_status_is
 
 import re
 from functools import partial
+from http.cookiejar import CookieJar
 import json
 import logging
 import asyncio
 import argparse
 
 from eporner_api.modules import errors as provider_errors
+from eporner_api.modules.account import AccountReader, SessionCookies, playlist_rows, subscription_rows, video_rows
+from eporner_api.modules.errors import SignInRequired
 from base_api import append_url_path, profile_base_url, replace_url_path
 from urllib.parse import urlsplit, urlencode
 from base_api.modules.provider import fetch_content, download_errors, prepare_download_config
@@ -42,7 +45,7 @@ from base_api import (
     make_iterator_config as _base_make_iterator_config,
 )
 from base_api.modules.static_functions import normalize_quality_value, choose_quality_from_list, str_to_bool, get_text_safe
-from base_api.modules.errors import DownloadCancelled, HTTPStatusError, ResourceGone, VideoUnavailable
+from base_api.modules.errors import DownloadCancelled, HTTPStatusError, ResourceGone
 
 from eporner_api.modules.errors import (ProxyError, BotDetection, NotFound, NetworkError, UnknownNetworkError,
                                         DownloadFailed)
@@ -300,8 +303,10 @@ class Video(BaseMedia):
         quality: str | int,
         mode: Encoding | str,
     ) -> str:
-        if isinstance(mode, Encoding):
-            mode = mode.value
+        return self._select_download(quality, mode)[1]
+
+    def _select_download(self, quality: str | int, mode: Encoding | str) -> tuple[int, str]:
+        mode = mode.lower()
         available = [quality for quality, urls in (self.parsed_urls or {}).items() if urls.get(mode)]
         if not available:
             raise ValueError(f"No download URLs for encoding={mode!r}: {self.url}")
@@ -312,7 +317,7 @@ class Video(BaseMedia):
 
         url = self.parsed_urls[f"{quality}p"].get(mode)
         if url:
-            return url
+            return quality, url
 
         raise ValueError(
             f"No download URL for {self.url}: "
@@ -325,17 +330,21 @@ class Video(BaseMedia):
         self,
         configuration: DownloadConfigRAW,
         mode: Encoding | str,
+        *, account: Account | None = None,
     ):
         await self.load_fields("parsed_urls", "title")
 
         config = prepare_download_config(configuration, self.title)
-        url = self.get_url_by_quality(
+        height, url = self._select_download(
             quality=config.quality,
             mode=mode,
         )
 
         if config.stop_event is not None and config.stop_event.is_set():
             raise DownloadCancelled("Download cancelled.")
+        reader = account._reader if account is not None else self.core
+        if height >= 1080 and isinstance(reader, AccountReader):
+            return await reader.download(self.core, url, config)
         try:
             response = await self.core.request(url, method="HEAD", timeout=config.read_timeout)
         except HTTPStatusError as error:
@@ -345,7 +354,7 @@ class Video(BaseMedia):
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             section = urlsplit(response.url).path.strip("/").split("/", 1)[0]
             if section == "login":
-                raise VideoUnavailable("Eporner requires sign-in to download this video")
+                raise SignInRequired()
             if content_type in {"text/html", "application/xhtml+xml"}:
                 raise DownloadFailed("Eporner returned a web page for the MP4 download")
 
@@ -704,19 +713,160 @@ class Channel(BaseProfile):
         }
 
 
+def _listing_stream(core, url, constructor, rows, pages, iterator_config, start_page):
+    def page_url(page):
+        return url if page == 1 else append_url_path(url, page, "")
+
+    return paginated_stream(
+        core=core, constructor=constructor, item_extractor=rows,
+        iterator_config=iterator_config or make_iterator_config(load_specific_sources=()),
+        pages=pages, start_page=start_page, verify_first=True,
+        page_url=page_url, page_info=partial(linked_page, page_url=page_url),
+        terminal_error=lambda error, page: page > 1 and http_status_is(error, 404),
+    )
+
+
+@dataclass(kw_only=True, slots=True)
+class User(BaseProfile):
+    """An EPorner member. Only their uploads belong in a creator feed."""
+
+    @staticmethod
+    def _extract_html(html_content: str) -> dict[str, object]:
+        parser = LexborHTMLParser(html_content)
+        name = parser.css_first(".pf-name")
+        if name is None:
+            raise NotFound("EPorner user profile was not found.")
+        picture = parser.css_first(".pf-avatar img")
+        stats = [node.text(strip=True) for node in parser.css(".pf-stats li b")]
+        return {
+            "name": name.text(strip=True),
+            "picture": picture.attributes.get("src") if picture else None,
+            "subscribers": stats[0] if stats else None,
+            "video_amount": stats[1] if len(stats) > 1 else None,
+            "video_views": stats[2] if len(stats) > 2 else None,
+            "websites": {},
+        }
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Video], None]:
+        base = profile_base_url(self.resolved_url or self.url)
+        return _listing_stream(
+            self.core, append_url_path(base, "uploaded-videos", ""), Video,
+            partial(video_rows, private=False), pages, iterator_config, start_page,
+        )
+
+
+@dataclass(kw_only=True, slots=True)
+class Playlist(BaseMedia):
+    name: str
+    video_count: int | None = None
+    thumbnail: str | None = None
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Video], None]:
+        return _listing_stream(self.core, self.url, Video, video_rows, pages, iterator_config, start_page)
+
+
+def _subscription(*, url, **kwargs):
+    model = {"profile": User, "channel": Channel, "pornstar": Pornstar}[urlsplit(url).path.split("/")[1]]
+    return model(url=url, **kwargs)
+
+
+class Account:
+    """Read the signed-in member's lists using a browser session."""
+
+    def __init__(self, core: BaseCore, cookies: SessionCookies):
+        self._reader = AccountReader(core, cookies)
+        self._profile: str | None = None
+
+    async def verify_session(self) -> None:
+        self._profile = await self._reader.profile_url()
+
+    def copy_session_cookies(self) -> CookieJar:
+        return self._reader.copy_cookies()
+
+    def clear_session(self) -> None:
+        self._profile = None
+        self._reader.clear_cookies()
+
+    async def _listing(self, path, constructor, rows, pages, iterator_config, start_page):
+        if self._profile is None:
+            await self.verify_session()
+        url = urljoin(self._profile, path)
+        async with _listing_stream(
+            self._reader, url, constructor, rows, pages, iterator_config, start_page
+        ) as stream:
+            async for result in stream:
+                yield result
+
+    def get_history(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Video], None]:
+        validate_pagination(pages, start_page)
+        return self._listing("watched-videos/", Video, video_rows, pages, iterator_config, start_page)
+
+    def get_watch_later(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Video], None]:
+        validate_pagination(pages, start_page)
+        return self._listing("watch-later/", Video, video_rows, pages, iterator_config, start_page)
+
+    def get_favorites(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Video], None]:
+        validate_pagination(pages, start_page)
+        return self._listing("favourite-videos/", Video, video_rows, pages, iterator_config, start_page)
+
+    def get_playlists(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[Playlist], None]:
+        validate_pagination(pages, start_page)
+        return self._listing("playlists/", Playlist, playlist_rows, pages, iterator_config, start_page)
+
+    def get_subscriptions(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None,
+        *, start_page: int = 1,
+    ) -> AsyncGenerator[ScrapeResult[User | Channel | Pornstar], None]:
+        validate_pagination(pages, start_page)
+        return self._listing("my/subscriptions/", _subscription, subscription_rows, pages, iterator_config, start_page)
+
+
 class Client:
     def __init__(self, core: BaseCore | None = None):
         if core is None:
             core = BaseCore(RuntimeConfig())
         self.core = core
+        self.account: Account | None = None
         self.core.initialize_session()
         assert isinstance(self.core.session, AsyncSession)
         self.core.session.headers.update(headers)
 
+    def get_account(self, cookies: SessionCookies) -> Account:
+        self.account = Account(self.core, cookies)
+        return self.account
+
+    @property
+    def _media_core(self):
+        return self.account._reader if self.account else self.core
+
+    async def get_user(self, url: str, load_html: bool = True) -> User:
+        user = User(url=append_url_path(profile_base_url(url), ""), core=self._media_core)
+        if load_html:
+            await user.load_sources("html")
+        return user
+
     async def get_video(self, url: str, load_html: bool = False, load_api: bool = True) -> Video:
         """Returns the Video object for a given URL"""
         logger.info(f"Returning video object for: {url} HTML Scraping -> {load_html}")
-        video = Video(url=url, core=self.core)
+        video = Video(url=url, core=self._media_core)
         load_sources = tuple(
             source
             for source, enabled in (("api", load_api), ("html", load_html))
@@ -761,7 +911,7 @@ class Client:
         if iterator_config is None:
             iterator_config = make_iterator_config()
         return paginated_stream(
-            core=self.core,
+            core=self._media_core,
             constructor=Video,
             item_extractor=extractor_json,
             iterator_config=iterator_config,
@@ -781,7 +931,7 @@ class Client:
         validate_pagination(pages, start_page)
         page_url = lambda page: f"{ROOT_URL}cat/{category}/{page}/"
         return paginated_stream(
-            core=self.core,
+            core=self._media_core,
             constructor=Video,
             page_url=page_url,
             item_extractor=extractor,
@@ -795,14 +945,14 @@ class Client:
 
     async def get_pornstar(self, url: str, load_html: bool = True) -> Pornstar:
         logger.info(f"Returning Pornstar object for: {url} HTML Scraping -> {load_html}")
-        pornstar = Pornstar(url=url, core=self.core)
+        pornstar = Pornstar(url=url, core=self._media_core)
         if load_html:
             await pornstar.load_sources("html")
         return pornstar
 
     async def get_channel(self, url: str, load_html: bool = True) -> Channel:
         logger.info(f"Returning Channel object for: {url} HTML Scraping -> {load_html}")
-        channel = Channel(url=url, core=self.core)
+        channel = Channel(url=url, core=self._media_core)
         if load_html:
             await channel.load_sources("html")
         return channel

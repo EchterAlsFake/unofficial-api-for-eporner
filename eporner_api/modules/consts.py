@@ -17,12 +17,16 @@ headers = {
 
 
 def extractor(content: str, base_url: str = ROOT_URL) -> list[dict]:
-    videos_data = []
     lexbor = LexborHTMLParser(content)
     # Target individual video block containers
     region = lexbor.css_first("#vidresults, .profilemain #vidresultstop")
     if region is None:
         raise ValueError("Expected Eporner listing region missing")
+    return extract_video_cards(region, base_url)
+
+
+def extract_video_cards(region, base_url: str) -> list[dict]:
+    videos_data = []
     video_nodes = region.css("div.mb")
 
     for node in video_nodes:

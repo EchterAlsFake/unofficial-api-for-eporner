@@ -1,3 +1,10 @@
+# 3.1.0 — 2026-12-12
+
+- Connect a signed-in EPorner session with `Client.get_account(cookies)` to read subscriptions, Watch Later, favorite videos, watch history and playlists.
+- Browse playlist videos and creator uploads with `Playlist.videos()` and `User.videos()`.
+- Use the site's signed-in MP4 download link for 1080p and higher. Guest login redirects raise `SignInRequired` before writing a file.
+- Accept `Encoding.av1` when selecting an AV1 download.
+
 # 3.0.1 — 2026-11-30
 
 - Follow the canonical URL when a profile alias redirects, including when starting on a later page.
