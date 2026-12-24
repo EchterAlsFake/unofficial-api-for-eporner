@@ -1,3 +1,9 @@
+# 3.2.0 — 2026-12-24
+
+- Read the uploader name alongside the author link on listing cards. A missing uploader can still be loaded from the video page.
+- Update regression coverage for filtered profile pages, search query escaping, and relative video links.
+- Requires `eaf-base-api>=5.1.0`.
+
 # 3.1.0 — 2026-12-12
 
 - Connect a signed-in EPorner session with `Client.get_account(cookies)` to read subscriptions, Watch Later, favorite videos, watch history and playlists.

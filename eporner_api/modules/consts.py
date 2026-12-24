@@ -108,6 +108,8 @@ def extract_video_cards(region, base_url: str) -> list[dict]:
             "thumbnail": thumbnail,
             "thumbnails": thumbnails,
         }
+        if uploader_node and (name := uploader_node.text(strip=True)):
+            video_data["uploader"] = name
         if authors_urls is not None:
             video_data["authors_urls"] = authors_urls
         videos_data.append(video_data)

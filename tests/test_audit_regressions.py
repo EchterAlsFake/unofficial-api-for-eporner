@@ -1,17 +1,29 @@
-import pytest
-from unittest.mock import patch
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from base_api import BaseCore
+from base_api.modules.config import RuntimeConfig
 
 from eporner_api import api
 
 
-def test_search_distinct_pages_and_escaped_query():
-    client = object.__new__(api.Client)
-    client.core = object()
-    with patch.object(api, "scrape_stream") as stream:
-        client.search_videos("a&b/# 日本", pages=2)
-    urls = stream.call_args.kwargs["target_page_urls"]
-    queries = [parse_qs(urlsplit(url).query) for url in urls]
+@pytest.mark.asyncio
+async def test_search_distinct_pages_and_escaped_query():
+    pages = [
+        json.dumps({"page": page, "total_pages": 2, "videos": [
+            {"id": key, "url": f"https://www.eporner.com/video-{key}/"},
+        ]})
+        for page, key in enumerate(("AbC123", "Def456"), start=1)
+    ]
+    async with BaseCore() as core:
+        client = api.Client(core)
+        config = api.make_iterator_config(load_specific_sources=())
+        with patch.object(core, "fetch_text", AsyncMock(side_effect=pages)) as fetch:
+            stream = client.search_videos("a&b/# 日本", pages=2, iterator_config=config)
+            assert [row.unwrap().video_id async for row in stream] == ["AbC123", "Def456"]
+    queries = [parse_qs(urlsplit(call.args[0]).query) for call in fetch.await_args_list]
     assert [q["page"] for q in queries] == [["1"], ["2"]]
     assert all(q["query"] == ["a&b/# 日本"] for q in queries)
 
@@ -75,7 +87,6 @@ def test_structured_metadata_shapes(metadata):
 
 def test_api_listing_metadata_types():
     from eporner_api.modules.consts import extractor_json
-    import json
 
     row = extractor_json(
         json.dumps(
@@ -101,10 +112,6 @@ def test_api_listing_metadata_types():
 
 @pytest.mark.asyncio
 async def test_cli_closes_session_and_reports_false_download(capsys, tmp_path):
-    from unittest.mock import AsyncMock, MagicMock
-    from base_api import BaseCore
-    from base_api.modules.config import RuntimeConfig
-
     core = BaseCore(RuntimeConfig())
     video = MagicMock(title="Example", length="10", url="https://example.com/video")
     video.load_fields = AsyncMock()
@@ -152,8 +159,6 @@ def test_deleted_api_video():
 
 @pytest.mark.asyncio
 async def test_channel_soft_404_is_not_success():
-    from unittest.mock import AsyncMock
-
     channel = api.Channel(url="https://www.eporner.com/channel/missing/", core=object())
     with patch.object(
         api,
